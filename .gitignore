@@ -8,5 +8,9 @@ model/
 .idea/
 .vscode/
 .env
+.env.*
+!.env.example
+.pytest_cache/
+.coverage
 venv/
 .venv/
