@@ -100,6 +100,22 @@ class TestDrugInfoAPI(unittest.TestCase):
                 self.assertEqual(len(res), 1)
                 self.assertEqual(res[0]["drug_name"], "Парацетамол")
 
+    def test_all_models_rate_limited_sets_cooldown(self):
+        """Проверяем активацию общего cooldown, когда все модели пула отдают 429"""
+        with patch("app.services.gpt_service.GEMINI_API_KEY", "test-key"), \
+             patch("google.genai.Client") as mock_client_cls:
+            mock_client = MagicMock()
+            mock_client.models.generate_content.side_effect = Exception(
+                "429 RESOURCE_EXHAUSTED: Rate limit exceeded"
+            )
+            mock_client_cls.return_value = mock_client
+
+            api = DrugInfoAPI()
+            res = api.get_batch_drug_info(["Парацетамол"])
+            self.assertEqual(res, [])
+            self.assertGreater(api._rate_limited_until, 0.0)
+            self.assertEqual(mock_client.models.generate_content.call_count, len(api._models))
+
 
 if __name__ == "__main__":
     unittest.main()

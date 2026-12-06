@@ -20,6 +20,7 @@ class DrugInfoAPI:
     SYSTEM_INSTRUCTION = (
         "Ты — профессиональный фармацевтический валидатор и эксперт.\n"
         "Для каждого переданного товара из аптечного каталога определи:\n"
+        "0. query (str): исходная строка из переданного списка товаров без изменений.\n"
         "1. is_drug (bool): является ли товар лекарственным средством (НЕ БАД, не косметика, не медтехника).\n"
         "2. drug_name (str): нормализованное торговое/международное название лекарства (или null если не лекарство).\n"
         "3. active_ingredient (str): точное международное непатентованное наименование (МНН) действующего вещества.\n"
@@ -33,8 +34,8 @@ class DrugInfoAPI:
         "Верни строго JSON массив объектов с указанными полями."
     )
 
-    MAX_RETRIES_PER_MODEL = 2
-    BASE_BACKOFF_SECONDS = 1.5
+    MAX_RETRIES_PER_MODEL = 1
+    BASE_BACKOFF_SECONDS = 0.5
 
     def __init__(self):
         if not GEMINI_API_KEY:
@@ -54,6 +55,8 @@ class DrugInfoAPI:
         unique_models = [m for m in models if m and not (m in seen or seen.add(m))]
         self._models = unique_models[:3]
         self._current_model_idx = 0
+        self._rate_limited_until = 0.0
+        self._model_cooldowns: Dict[str, float] = {}
         logger.info(
             "Gemini Triple-Model API клиент инициализирован (пул моделей: %s)",
             self._models,
@@ -81,12 +84,25 @@ class DrugInfoAPI:
         if not queries or self._client is None:
             return []
 
+        now = time.time()
+        if now < self._rate_limited_until:
+            logger.debug(
+                "Gemini API в режиме rate-limit cooldown (еще %.1fs), используем локальный fallback",
+                self._rate_limited_until - now,
+            )
+            return []
+
         prompt = (
             f"Проанализируй список товаров ({len(queries)} позиций) и верни JSON массив:\n"
             f"{json.dumps(queries, ensure_ascii=False)}"
         )
 
-        models_to_try = self._get_active_models_order()
+        models_to_try = [
+            m for m in self._get_active_models_order()
+            if now >= getattr(self, "_model_cooldowns", {}).get(m, 0.0)
+        ]
+        if not models_to_try:
+            return []
 
         for model_name in models_to_try:
             for attempt in range(1, self.MAX_RETRIES_PER_MODEL + 1):
@@ -106,7 +122,7 @@ class DrugInfoAPI:
                             system_instruction=self.SYSTEM_INSTRUCTION,
                             response_mime_type="application/json",
                             temperature=0.3,
-                            max_output_tokens=4096,
+                            max_output_tokens=8192,
                         ),
                     )
 
@@ -139,20 +155,23 @@ class DrugInfoAPI:
                 except Exception as e:
                     err_msg = str(e)
                     if "429" in err_msg or "RESOURCE_EXHAUSTED" in err_msg:
-                        backoff = self.BASE_BACKOFF_SECONDS * (2 ** (attempt - 1))
+                        self._model_cooldowns[model_name] = time.time() + 60.0
                         logger.warning(
-                            "Rate-limit (429) на модели %s, переключение или backoff %.1fs...",
+                            "Rate-limit (429) на Gemini API (%s), cooldown 60s активирован, пробуем следующую модель...",
                             model_name,
-                            backoff,
                         )
-                        time.sleep(backoff)
-                        # Переходим к следующей модели из пула при 429
                         break
                     else:
                         logger.error(
                             "Ошибка запроса к %s: %s", model_name, err_msg
                         )
                         break
+
+        check_now = time.time()
+        if self._models and all(
+            check_now < self._model_cooldowns.get(m, 0.0) for m in self._models
+        ):
+            self._rate_limited_until = check_now + 60.0
 
         logger.error(
             "Не удалось обработать батч из %d позиций всеми моделями пула",
