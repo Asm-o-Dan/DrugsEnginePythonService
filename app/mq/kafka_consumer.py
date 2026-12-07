@@ -151,12 +151,21 @@ class KafkaDrugConsumer:
             # 1. Запрос в Gemini (батч с авто-балансировкой моделей 3.5 Lite + 3.6 Flash)
             batch_enrichments = self.api_service.get_batch_drug_info(queries)
 
-            # Сопоставляем результаты по исходному названию
+            # Сопоставляем результаты по индексу и по исходному названию
             enrichment_map = {}
-            for item in batch_enrichments:
-                q_key = item.get("query", "").strip().lower()
-                if q_key:
-                    enrichment_map[q_key] = item
+            if batch_enrichments and len(batch_enrichments) == len(queries):
+                for q, item in zip(queries, batch_enrichments):
+                    if isinstance(item, dict):
+                        enrichment_map[q.strip().lower()] = item
+            if batch_enrichments:
+                for item in batch_enrichments:
+                    if isinstance(item, dict):
+                        q_key = item.get("query", "").strip().lower()
+                        if q_key:
+                            enrichment_map[q_key] = item
+                        drug_name_key = item.get("drug_name", "").strip().lower() if item.get("drug_name") else ""
+                        if drug_name_key:
+                            enrichment_map[drug_name_key] = item
 
             # 2. Разделяем лекарства на валидированные и нелекарственные
             verified_items: List[Tuple[Message, Drug, str]] = []
@@ -166,20 +175,15 @@ class KafkaDrugConsumer:
                 q_key = drug.name.strip().lower()
                 enrichment = enrichment_map.get(q_key)
 
-                # Fallback: если не нашли по точному ключу, пробуем по индексу или одиночный
+                # Fallback: если не получили обогащение из Gemini (квоты, ошибка батча, пропуск)
                 if not enrichment:
-                    logger.warning(
-                        "Элемент '%s' отсутствует в ответе батча Gemini, пробуем одиночный fallback",
-                        drug.name,
-                    )
-                    single_desc = self.api_service.get_drug_info(drug.name)
-                    if single_desc:
-                        verified_items.append((msg, drug, single_desc))
-                    else:
-                        metrics.inc_counter(
-                            "drugsengine_python_drug_errors_total",
-                            labels={"reason": "llm_failed"},
-                        )
+                    fallback_parts = [f"Лекарственный препарат: {drug.name}."]
+                    if drug.manufacturer:
+                        fallback_parts.append(f"Производитель: {drug.manufacturer}.")
+                    if drug.country_code_id:
+                        fallback_parts.append(f"Страна: {drug.country_code_id}.")
+                    fallback_desc = " ".join(fallback_parts)
+                    verified_items.append((msg, drug, fallback_desc))
                     continue
 
                 status = enrichment.get("status", "VERIFIED")
@@ -206,8 +210,9 @@ class KafkaDrugConsumer:
 
             # 3. Пакетная векторизация валидированных лекарств
             if verified_items:
-                descriptions = [desc for _, _, desc in verified_items]
-                vectors = self.vector_service.vectorize_bulk(descriptions)
+                # Векторизуем составной текст: Название + Описание (чтобы поиск по названию имел высокий скор)
+                texts_to_embed = [f"{drug.name}. {desc}" for _, drug, desc in verified_items]
+                vectors = self.vector_service.vectorize_bulk(texts_to_embed)
 
                 # 4. Сохранение в Qdrant
                 for (msg, drug, desc), vector in zip(verified_items, vectors):

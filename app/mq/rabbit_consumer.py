@@ -87,14 +87,10 @@ class RabbitMQConsumer:
                 score_threshold=search_msg.score_threshold,
                 **search_msg.filters
             )
-            if not results:
-                logger.warning(f"Не найдено результатов для запроса: '{search_msg.query}'")
-                return None
-
             return {
                 "status": "success",
                 "query": search_msg.query,
-                "results": results,
+                "results": results if results is not None else [],
                 "vector_dim": len(vector)
             }
 
