@@ -94,8 +94,8 @@ def supervise_consumers(consumers: list):
 def main():
     vector_service, qdrant_service = init_services()
 
-    # Запуск HTTP сервера для health checks (/health) и Prometheus метрик (/metrics)
-    start_health_server(qdrant_service, port=8000)
+    # Запуск HTTP сервера для health checks (/health), Prometheus метрик (/metrics) и векторного поиска (/api/v1/search)
+    start_health_server(qdrant_service, vector_service=vector_service, port=8000)
 
     consumers = [
         (run_kafka_consumer, (vector_service, qdrant_service)),
