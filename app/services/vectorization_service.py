@@ -1,8 +1,18 @@
+import os
 import json
 import logging
 from typing import List, Dict, Any, Union, Optional
 from sentence_transformers import SentenceTransformer
 from functools import lru_cache
+
+try:
+    from app.config import MODEL_PATH, MODEL_NAME
+except ImportError:
+    try:
+        from config import MODEL_PATH, MODEL_NAME
+    except ImportError:
+        MODEL_PATH = os.getenv("MODEL_PATH", "/app/model")
+        MODEL_NAME = os.getenv("MODEL_NAME", "sentence-transformers/LaBSE")
 
 # Настройка логирования
 logging.basicConfig(
@@ -23,17 +33,29 @@ class VectorizationService:
     _model = None
     _embedding_dim = None
 
-    def __new__(cls, model_name: str = 'sentence-transformers/LaBSE'):
+    def __new__(cls, model_name: Optional[str] = None):
         if cls._instance is None:
             cls._instance = super().__new__(cls)
             cls._instance._initialize(model_name)
         return cls._instance
 
-    def _initialize(self, model_name: str):
-        """Инициализация модели (вызывается только один раз)"""
+    def _initialize(self, model_name: Optional[str] = None):
+        """Инициализация модели с поддержкой кэширования в Docker Volume"""
         try:
-            logger.info(f"Загрузка модели {model_name}...")
-            self._model = SentenceTransformer(model_name)
+            target_model = model_name or MODEL_NAME
+
+            # Проверяем, существует ли сохраненная модель в томе
+            if MODEL_PATH and os.path.exists(MODEL_PATH) and len(os.listdir(MODEL_PATH)) > 0:
+                logger.info(f"Загрузка модели из постоянного тома кэша: {MODEL_PATH}...")
+                self._model = SentenceTransformer(MODEL_PATH)
+            else:
+                logger.info(f"Кэш в томе пуст. Загрузка {target_model} и сохранение в {MODEL_PATH}...")
+                self._model = SentenceTransformer(target_model)
+                if MODEL_PATH:
+                    os.makedirs(MODEL_PATH, exist_ok=True)
+                    self._model.save(MODEL_PATH)
+                    logger.info(f"Модель успешно сохранена в кэш тома: {MODEL_PATH}")
+
             self._embedding_dim = self._model.get_sentence_embedding_dimension()
             logger.info(
                 f"Модель успешно загружена. "
@@ -57,16 +79,22 @@ class VectorizationService:
             raise VectorizationError("Размерность эмбеддингов не определена")
         return self._embedding_dim
 
-    @lru_cache(maxsize=1000)
+    @staticmethod
+    @lru_cache(maxsize=5000)
+    def _encode_text_cached(model: Any, text: str) -> tuple[float, ...]:
+        """Неизменяемый кэш эмбеддингов для предотвращения повреждения памяти"""
+        raw_vector = model.encode(text, show_progress_bar=False)
+        return tuple(float(x) for x in raw_vector)
+
     def vectorize_text(self, text: str) -> List[float]:
         """
-        Векторизация текста с кэшированием
+        Векторизация текста с безопасным кэшированием (возвращает независимую копию)
 
         Args:
-            text: Текст для векторизации (должен быть достаточно уникальным)
+            text: Текст для векторизации
 
         Returns:
-            Векторное представление текста
+            Список float (независимая копия)
 
         Raises:
             VectorizationError: В случае ошибки векторизации
@@ -80,10 +108,12 @@ class VectorizationService:
                 logger.warning(f"Очень длинный текст ({len(text)} символов), возможны проблемы с памятью")
 
             logger.debug(f"Векторизация текста (длина: {len(text)} символов)")
-            vector = self.model.encode(text, show_progress_bar=False).tolist()
+            cached_tuple = self._encode_text_cached(self.model, text)
             logger.debug("Векторизация успешно завершена")
-            return vector
+            return list(cached_tuple)
 
+        except ValueError:
+            raise
         except Exception as e:
             logger.error(
                 f"Ошибка векторизации текста: {str(e)}\n"
@@ -139,10 +169,6 @@ class VectorizationService:
                 raise ValueError("Тексты должны быть непустым списком")
 
             logger.info(f"Пакетная векторизация {len(texts)} текстов")
-
-            # Очистка кэша перед большими пакетами
-            if len(texts) > 50:
-                self.vectorize_text.cache_clear()
 
             vectors = self.model.encode(texts, show_progress_bar=True, batch_size=32).tolist()
             logger.info("Пакетная векторизация успешно завершена")

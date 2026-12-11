@@ -1,245 +1,198 @@
-import datetime
+import json
 import logging
-from together import Together
-import requests
-from typing import Optional, List, Dict
-import itertools
-from g4f.client import Client
-from g4f.Provider import RetryProvider, Phind, Liaobots
+import time
+from typing import Dict, List, Optional
 
-# Настройка логирования
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - %(levelname)s - %(message)s"
-)
+from google import genai
+from google.genai import types
+
+from app.config import GEMINI_API_KEY, GEMINI_MODEL
+
 logger = logging.getLogger(__name__)
 
 
 class DrugInfoAPI:
-    """Класс для работы с API генерации описаний лекарств с Round Robin стратегией"""
+    """Сервис пакетного обогащения и валидации достоверности лекарств
+    через Google Gemini API с мульти-модельным балансировщиком (Flash Lite + Flash)
+    и Structured JSON Schema.
+    """
+
+    SYSTEM_INSTRUCTION = (
+        "Ты — профессиональный фармацевтический валидатор и эксперт.\n"
+        "Для каждого переданного товара из аптечного каталога определи:\n"
+        "0. query (str): исходная строка из переданного списка товаров без изменений.\n"
+        "1. is_drug (bool): является ли товар лекарственным средством (НЕ БАД, не косметика, не медтехника).\n"
+        "2. drug_name (str): нормализованное торговое/международное название лекарства (или null если не лекарство).\n"
+        "3. active_ingredient (str): точное международное непатентованное наименование (МНН) действующего вещества.\n"
+        "4. indications (list[str]): список из ровно 3 ключевых медицинских показаний/диагнозов.\n"
+        "5. analogs (list[str]): список из ровно 3 проверенных торговых аналогов (с тем же МНН или действием).\n"
+        "6. description (str): строго одна строка в формате: "
+        "'Применение: [применение], Диагнозы: [диагноз 1, диагноз 2, диагноз 3], "
+        "Действующее вещество: [МНН], Аналоги: [аналог 1, аналог 2, аналог 3]'.\n"
+        "7. status (str): один из вердиктов: 'VERIFIED' (подлинное лекарство), "
+        "'NOT_DRUG' (гигиена, косметика, БАД, изделие), 'INVALID' (битый текст, ошибка парсера).\n\n"
+        "Верни строго JSON массив объектов с указанными полями."
+    )
+
+    MAX_RETRIES_PER_MODEL = 1
+    BASE_BACKOFF_SECONDS = 0.5
 
     def __init__(self):
-        # Конфигурация API
-        self.api_config = {
-            "deepinfra": {
-                "url": "https://api.deepinfra.com/v1/inference/deepseek-ai/DeepSeek-V3",
-                "headers": {
-                    "Authorization": "Bearer 6hxoDsvx7Kh5sMI5XZiV2n4Y11Gl3mt1",
-                    "Content-Type": "application/json"
-                },
-                "enabled": True,
-                "enable_time":None
-            },
-            "together": {
-                "api_key": "40e343a9294ac61cf9b957ecbfcc78e728f413230f626e157e43bea3458fb360",
-                "model": "deepseek-ai/DeepSeek-V3",
-                "enabled": True,
-                "enable_time": None
-            },
-            "fireworks": {
-                "url": "https://api.fireworks.ai/inference/v1/chat/completions",
-                "api_key": "fw_3ZLGuZa7QTR7LnJKiM2XfJ73",
-                "model": "accounts/fireworks/models/llama-v3p1-8b-instruct",
-                "enabled": True,
-                "enable_time": None
-            },
-            "g4f": {
-                "model": "gpt-4",
-                "providers": [Phind, Liaobots],
-                "enabled": True,
-                "enable_time": None
-            }
-        }
+        if not GEMINI_API_KEY:
+            logger.error("GEMINI_API_KEY не задан! Обогащение данных будет недоступно.")
+            self._client = None
+            return
 
-        # Шаблоны промптов
-        self.prompt_templates = {
-            "basic": (
-                "Ты — ассистент, который коротко и четко составляет описание лекарства. "
-                "ЕСЛИ ТО ЧТО Я ПРИШЛЮ ТЕБЕ БУДЕТ НЕ ЛЕКАРСТВОМ, ПРОСТО СКАЖИ, ЧТО ЭТО ННЕ ЛЕКАРСТВО И Я [область применения]."
-                "Формат ответа: Название: [название], Применение: [применение], "
-                "Диагнозы: [диагнозы], Вещество: [вещество], Аналоги: [аналоги]. "
-                "Ответь в 1 строке."
-            ),
-            "strict": (
-                "Название лекарства: {drug_name}\n"
-                "ЕСЛИ ТО ЧТО Я ПРИШЛЮ ТЕБЕ БУДЕТ НЕ ЛЕКАРСТВОМ, ПРОСТО СКАЖИ, ЧТО ЭТО ННЕ ЛЕКАРСТВО И Я [область применения]\n"
-                "Кратко ответь строго в формате одной строки без переносов:\n"
-                "Применять при болях в: [где применять], "
-                "Диагнозы: [минимум 3 диагноза], "
-                "Действующее вещество: [вещество], "
-                "Аналоги: [минимум 3 аналога]"
+        self._client = genai.Client(api_key=GEMINI_API_KEY)
+        # Тройной пул моделей для максимальной утилизации всех доступных квот AI Studio
+        models = [
+            GEMINI_MODEL,
+            "gemini-3.5-flash-lite",
+            "gemini-3.6-flash",
+            "gemini-3.7-flash",
+        ]
+        seen = set()
+        unique_models = [m for m in models if m and not (m in seen or seen.add(m))]
+        self._models = unique_models[:3]
+        self._current_model_idx = 0
+        self._rate_limited_until = 0.0
+        self._model_cooldowns: Dict[str, float] = {}
+        logger.info(
+            "Gemini Triple-Model API клиент инициализирован (пул моделей: %s)",
+            self._models,
+        )
+
+    def _get_active_models_order(self) -> List[str]:
+        """Возвращает порядок моделей с ротацией для равномерного распределения квот"""
+        idx = self._current_model_idx % len(self._models)
+        self._current_model_idx = (self._current_model_idx + 1) % len(self._models)
+        return self._models[idx:] + self._models[:idx]
+
+    def get_batch_drug_info(self, queries: List[str]) -> List[Dict]:
+        """Пакетная обработка и валидация пачки лекарств (до 25-50 штук за 1 запрос).
+        
+        Гарантирует 100% экономию квот RPD:
+        20 запросов * 25 лекарств = 500 лекарств/день на одной модели,
+        а с пулом из 2 моделей = 1 000 лекарств/день!
+        
+        Args:
+            queries: Список строк/названий из парсера.
+            
+        Returns:
+            Список словарей с валидированными и обогащенными данными.
+        """
+        if not queries or self._client is None:
+            return []
+
+        now = time.time()
+        if now < self._rate_limited_until:
+            logger.debug(
+                "Gemini API в режиме rate-limit cooldown (еще %.1fs), используем локальный fallback",
+                self._rate_limited_until - now,
             )
-        }
+            return []
 
-        # Итератор для Round Robin
-        self.api_cycle = itertools.cycle(self._get_enabled_apis())
+        prompt = (
+            f"Проанализируй список товаров ({len(queries)} позиций) и верни JSON массив:\n"
+            f"{json.dumps(queries, ensure_ascii=False)}"
+        )
 
-        # Клиент для g4f
-        self.g4f_client = Client()
+        models_to_try = [
+            m for m in self._get_active_models_order()
+            if now >= getattr(self, "_model_cooldowns", {}).get(m, 0.0)
+        ]
+        if not models_to_try:
+            return []
 
-    def _get_enabled_apis(self) -> List[str]:
-        """Возвращает список включенных API"""
-        return [name for name, config in self.api_config.items() if config.get('enabled', True)]
+        for model_name in models_to_try:
+            for attempt in range(1, self.MAX_RETRIES_PER_MODEL + 1):
+                try:
+                    logger.debug(
+                        "Отправка батча (%d позиций) в модель %s (попытка %d)...",
+                        len(queries),
+                        model_name,
+                        attempt,
+                    )
+                    start_t = time.time()
 
-    def _call_deepinfra(self, drug_name: str) -> Optional[str]:
-        """Синхронный запрос к DeepInfra API"""
-        logger.info(f"Попытка запроса к DeepInfra для {drug_name}")
+                    response = self._client.models.generate_content(
+                        model=model_name,
+                        contents=prompt,
+                        config=types.GenerateContentConfig(
+                            system_instruction=self.SYSTEM_INSTRUCTION,
+                            response_mime_type="application/json",
+                            temperature=0.3,
+                            max_output_tokens=8192,
+                        ),
+                    )
 
-        prompt = self.prompt_templates["basic"] + f"\nНазвание лекарства: {drug_name}"
-        payload = {
-            "input": prompt,
-            "stop": ["<|eot_id|>"],
-            "stream": False
-        }
+                    duration = time.time() - start_t
 
-        try:
-            response = requests.post(
-                self.api_config["deepinfra"]["url"],
-                json=payload,
-                headers=self.api_config["deepinfra"]["headers"],
-                timeout=20
-            )
+                    if not response.text:
+                        logger.warning(
+                            "Модель %s вернула пустой ответ для батча", model_name
+                        )
+                        break
 
-            if response.status_code != 200:
-                logger.error(f"DeepInfra API error: {response.status_code}")
-                return None
+                    raw_text = response.text.strip()
+                    parsed = json.loads(raw_text)
 
-            result = response.json()
-            return result.get("results", [{}])[0].get("generated_text", "").strip()
+                    if isinstance(parsed, list):
+                        logger.info(
+                            "Батч из %d позиций успешно обработан моделью %s за %.2fs",
+                            len(parsed),
+                            model_name,
+                            duration,
+                        )
+                        return parsed
+                    else:
+                        logger.warning(
+                            "Модель %s вернула не массив: %s",
+                            model_name,
+                            raw_text[:100],
+                        )
 
-        except Exception as e:
-            logger.error(f"DeepInfra error: {str(e)}")
-            self.api_config["deepinfra"]["enabled"] = False
-            self.api_config["deepinfra"]["enable_time"] = datetime.datetime.now() + datetime.timedelta(minutes=5)
-            return None
+                except Exception as e:
+                    err_msg = str(e)
+                    if "429" in err_msg or "RESOURCE_EXHAUSTED" in err_msg:
+                        self._model_cooldowns[model_name] = time.time() + 60.0
+                        logger.warning(
+                            "Rate-limit (429) на Gemini API (%s), cooldown 60s активирован, пробуем следующую модель...",
+                            model_name,
+                        )
+                        break
+                    else:
+                        logger.error(
+                            "Ошибка запроса к %s: %s", model_name, err_msg
+                        )
+                        break
 
-    def _call_together(self, drug_name: str) -> Optional[str]:
-        """Запрос к Together API"""
-        logger.info(f"Попытка запроса к Together для {drug_name}")
+        check_now = time.time()
+        if self._models and all(
+            check_now < self._model_cooldowns.get(m, 0.0) for m in self._models
+        ):
+            self._rate_limited_until = check_now + 60.0
 
-        try:
-            client = Together(api_key=self.api_config["together"]["api_key"])
-            response = client.chat.completions.create(
-                model=self.api_config["together"]["model"],
-                messages=[{
-                    "role": "user",
-                    "content": self.prompt_templates["basic"] + drug_name
-                }],
-                timeout=20
-            )
-            return response.choices[0].message.content
-
-        except Exception as e:
-            logger.error(f"Together error: {str(e)}")
-            self.api_config["together"]["enabled"] = False
-            self.api_config["together"]["enable_time"] = datetime.datetime.now() + datetime.timedelta(minutes=5)
-            return None
-
-    def _call_fireworks(self, drug_name: str) -> Optional[str]:
-        """Запрос к Fireworks API"""
-        logger.info(f"Попытка запроса к Fireworks для {drug_name}")
-
-        payload = {
-            "model": self.api_config["fireworks"]["model"],
-            "messages": [{
-                "role": "user",
-                "content": self.prompt_templates["strict"].format(drug_name=drug_name)
-            }],
-            "max_tokens": 200,
-            "temperature": 0.6
-        }
-
-        try:
-            response = requests.post(
-                self.api_config["fireworks"]["url"],
-                headers={
-                    "Authorization": f"Bearer {self.api_config['fireworks']['api_key']}",
-                    "Content-Type": "application/json"
-                },
-                json=payload,
-                timeout=20
-            )
-            response.raise_for_status()
-            data = response.json()
-            return data['choices'][0]['message']['content']
-
-        except Exception as e:
-            logger.error(f"Fireworks error: {str(e)}")
-            self.api_config["fireworks"]["enabled"] = False
-            self.api_config["fireworks"]["enable_time"] = datetime.datetime.now() + datetime.timedelta(minutes=5)
-            return None
-
-    def _call_g4f(self, drug_name: str) -> Optional[str]:
-        """Запрос через GPT4Free"""
-        logger.info(f"Попытка запроса через GPT4Free для {drug_name}")
-
-        try:
-            response = self.g4f_client.chat.completions.create(
-                model=self.api_config["g4f"]["model"],
-                messages=[{
-                    "role": "user",
-                    "content": self.prompt_templates["basic"] + f"\nНазвание лекарства: {drug_name}"
-                }],
-                timeout=20
-            )
-            return response.choices[0].message.content
-
-        except Exception as e:
-            logger.error(f"GPT4Free error: {str(e)}")
-            self.api_config["g4f"]["enabled"] = False
-            self.api_config["g4f"]["enable_time"] = datetime.datetime.now() + datetime.timedelta(minutes=5)
-            return None
-
-    def _enable_api(self):
-        api_names = [name for name, config in self.api_config.items()]
-        for api_name in api_names:
-            if self.api_config[api_name]["enable_time"] is not None:
-                if self.api_config[api_name]["enable_time"] <= datetime.datetime.now():
-                    self.api_config[api_name]["enabled"] = True
-                    self.api_config[api_name]["enable_time"] = None
-
+        logger.error(
+            "Не удалось обработать батч из %d позиций всеми моделями пула",
+            len(queries),
+        )
+        return []
 
     def get_drug_info(self, drug_name: str) -> Optional[str]:
-        """
-        Основной метод для получения информации о лекарстве
-        с автоматическим переключением между API при ошибках
-        """
-        self._enable_api()
-        enabled_apis = self._get_enabled_apis()
-        if not enabled_apis:
-            logger.error("Все API отключены из-за ошибок")
-            return None
-
-        # Пробуем каждый доступный API по кругу
-        for _ in range(len(enabled_apis)):
-            api_name = next(self.api_cycle)
-
-            if not self.api_config[api_name]["enabled"]:
-                continue
-
-            logger.info(f"Используем API: {api_name}")
-
-            try:
-                if api_name == "deepinfra":
-                    result = self._call_deepinfra(drug_name)
-                elif api_name == "together":
-                    result = self._call_together(drug_name)
-                elif api_name == "fireworks":
-                    result = self._call_fireworks(drug_name)
-                elif api_name == "g4f":
-                    result = self._call_g4f(drug_name)
-                else:
-                    continue
-
-                if result is not None and result != "" and "Извините" not in result :
-                    return result
-
-                logger.warning(f"API {api_name} вернул None, пробуем следующий")
-
-            except Exception as e:
-                logger.error(f"Неожиданная ошибка в {api_name}: {str(e)}")
-                self.api_config[api_name]["enabled"] = False
-                continue
-
-        logger.error("Не удалось получить ответ ни от одного API")
+        """Одиночный метод обогащения (для обратной совместимости)"""
+        batch_res = self.get_batch_drug_info([drug_name])
+        if batch_res:
+            item = batch_res[0]
+            if item.get("status") == "VERIFIED" or item.get("is_drug"):
+                desc = item.get("description")
+                if desc:
+                    return desc
+                # Синтезируем описание, если поле description пустое
+                return (
+                    f"Применение: {item.get('drug_name', drug_name)}, "
+                    f"Диагнозы: {', '.join(item.get('indications', []))}, "
+                    f"Действующее вещество: {item.get('active_ingredient', '')}, "
+                    f"Аналоги: {', '.join(item.get('analogs', []))}"
+                )
         return None

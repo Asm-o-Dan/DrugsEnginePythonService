@@ -1,11 +1,22 @@
 import time
-import pika
 import json
 import logging
-from typing import Optional, Dict, Any
-from pika.adapters.blocking_connection import BlockingChannel
-from pika.spec import BasicProperties
+from typing import Optional, Dict, Any, Union
 
+try:
+    import pika
+    from pika.adapters.blocking_connection import BlockingChannel
+    from pika.spec import BasicProperties
+except ImportError:
+    pika = None
+    class BlockingChannel:
+        pass
+    class BasicProperties:
+        def __init__(self, **kwargs):
+            for k, v in kwargs.items():
+                setattr(self, k, v)
+
+from app.Classes.classes import SearchQueryMessage
 from app.config import RABBITMQ_HOST, RABBITMQ_QUEUE, RABBITMQ_PREFETCH_COUNT
 
 # Настройка логирования
@@ -58,25 +69,28 @@ class RabbitMQConsumer:
             logger.error(f"Ошибка подключения: {str(e)}", exc_info=True)
             return False
 
-    def _process_message(self, text: str) -> Optional[Dict[str, Any]]:
-        """Обработка текстового сообщения через векторные сервисы"""
+    def _process_message(self, raw_input: Union[str, Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """Обработка текстового или JSON сообщения через векторные сервисы"""
         try:
-            logger.debug(f"Обработка текста (длина: {len(text)} символов)")
+            search_msg = SearchQueryMessage.from_message(raw_input)
+            logger.debug(f"Обработка поискового запроса: '{search_msg.query}' (limit: {search_msg.limit})")
 
-            # Векторизация текста
-            vector = self.vector_service.vectorize_text(text)
+            # Векторизация чистого текста запроса (без JSON синтаксиса)
+            vector = self.vector_service.vectorize_text(search_msg.query)
             if not vector:
                 raise ValueError("Ошибка векторизации")
 
             # Поиск в Qdrant
-            results = self.qdrant_service.search_vector(vector)
-            if not results:
-                logger.warning("Не найдено результатов")
-                return None
-
+            results = self.qdrant_service.search_vector(
+                vector=vector,
+                limit=search_msg.limit,
+                score_threshold=search_msg.score_threshold,
+                **search_msg.filters
+            )
             return {
                 "status": "success",
-                "results": results,
+                "query": search_msg.query,
+                "results": results if results is not None else [],
                 "vector_dim": len(vector)
             }
 
@@ -96,13 +110,20 @@ class RabbitMQConsumer:
     ) -> None:
         """Callback для обработки входящих сообщений"""
         try:
-            message_id = properties.message_id or method.delivery_tag
+            message_id = getattr(properties, 'message_id', None) or method.delivery_tag
             logger.info(f"Получено сообщение ID: {message_id}")
 
             try:
                 text = body.decode('utf-8')
             except UnicodeDecodeError:
-                logger.error("Неверный формат сообщения")
+                logger.error("Неверный формат сообщения (не UTF-8)")
+                if getattr(properties, 'reply_to', None):
+                    self._send_response(
+                        channel,
+                        properties.reply_to,
+                        getattr(properties, 'correlation_id', None),
+                        {"status": "error", "message": "Invalid UTF-8 encoding"}
+                    )
                 channel.basic_nack(delivery_tag=method.delivery_tag, requeue=False)
                 return
 
@@ -110,11 +131,11 @@ class RabbitMQConsumer:
             response = self._process_message(text)
 
             # Отправка ответа (если указана очередь для ответа)
-            if properties.reply_to:
+            if getattr(properties, 'reply_to', None):
                 self._send_response(
                     channel,
                     properties.reply_to,
-                    properties.correlation_id,
+                    getattr(properties, 'correlation_id', None),
                     response or {"status": "error", "message": "Processing failed"}
                 )
 
@@ -124,7 +145,15 @@ class RabbitMQConsumer:
 
         except Exception as e:
             logger.critical(f"Критическая ошибка: {str(e)}", exc_info=True)
-            channel.basic_nack(delivery_tag=method.delivery_tag, requeue=True)
+            if properties and getattr(properties, 'reply_to', None):
+                self._send_response(
+                    channel,
+                    properties.reply_to,
+                    getattr(properties, 'correlation_id', None),
+                    {"status": "error", "message": f"Internal processing failure: {str(e)}"}
+                )
+            # Отклоняем без повторного зацикливания (requeue=False) для предотвращения poison pill шторма
+            channel.basic_nack(delivery_tag=method.delivery_tag, requeue=False)
 
     def _send_response(
             self,

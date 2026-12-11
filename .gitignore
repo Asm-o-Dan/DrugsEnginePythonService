@@ -3,8 +3,14 @@ __pycache__/
 *.py[cod]
 *$py.class
 *.log
+logs/
+model/
 .idea/
 .vscode/
 .env
+.env.*
+!.env.example
+.pytest_cache/
+.coverage
 venv/
 .venv/
