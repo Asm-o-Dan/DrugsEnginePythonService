@@ -83,4 +83,4 @@ python main.py
 ---
 
 ## 📄 Лицензия
-Распространяется под лицензией MIT. Автор: **Даниил Гандапас** ([@Asm-o-Dan](https://github.com/Asm-o-Dan)).
+Распространяется под лицензией GNU GPL-3.0 (см. файл LICENSE). Автор: **Даниил Гандапас** ([@Asm-o-Dan](https://github.com/Asm-o-Dan)).
