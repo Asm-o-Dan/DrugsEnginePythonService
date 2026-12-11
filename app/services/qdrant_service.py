@@ -1,4 +1,4 @@
-from typing import List, Optional, Dict, Any, Union
+from typing import List, Optional, Dict, Any, Tuple, Union
 from qdrant_client import QdrantClient
 from qdrant_client.models import PointStruct, VectorParams, Distance, ScoredPoint, Filter
 from qdrant_client.http.exceptions import UnexpectedResponse, ResponseHandlingException
@@ -104,16 +104,7 @@ class QdrantService:
             return False
 
         try:
-            point = PointStruct(
-                id=drug.id,
-                vector=vector,
-                payload={
-                    "name": drug.name,
-                    "id": drug.id,
-                    "description": getattr(drug, "description", ""),
-                    "category": getattr(drug, "category", "")
-                }
-            )
+            point = self._build_point(drug, vector)
 
             self.client.upsert(
                 collection_name=collection_name,
@@ -128,6 +119,64 @@ class QdrantService:
             logger.error(f"Ошибка при добавлении вектора: {str(e)}")
             self._reconnect()
             return False
+
+    @staticmethod
+    def _build_point(drug: Drug, vector: List[float]) -> PointStruct:
+        return PointStruct(
+            id=drug.id,
+            vector=vector,
+            payload={
+                "name": drug.name,
+                "id": drug.id,
+                "description": getattr(drug, "description", ""),
+                "category": getattr(drug, "category", "")
+            }
+        )
+
+    def add_vectors_bulk(
+            self,
+            items: List[Tuple[Drug, List[float]]],
+            collection_name: str = "drug_collection",
+            chunk_size: int = 256,
+    ) -> List[bool]:
+        """Пакетный upsert: один HTTP-запрос на чанк вместо запроса на каждую точку.
+
+        Возвращает список флагов успеха в том же порядке, что и items.
+        Если пакетный upsert чанка упал, чанк дозаписывается поточечно через add_vector,
+        чтобы одна битая точка не блокировала коммит оффсетов остальных.
+        """
+        results = [False] * len(items)
+        valid_idx = [
+            i for i, (_, vector) in enumerate(items)
+            if self._validate_vector(vector, collection_name)
+        ]
+
+        for start in range(0, len(valid_idx), chunk_size):
+            chunk = valid_idx[start:start + chunk_size]
+            points = [self._build_point(*items[i]) for i in chunk]
+            try:
+                self.client.upsert(
+                    collection_name=collection_name,
+                    points=points,
+                    wait=True
+                )
+                for i in chunk:
+                    results[i] = True
+                logger.debug(f"Пакетно добавлено {len(points)} векторов в {collection_name}")
+            except Exception as e:
+                logger.warning(
+                    f"Пакетный upsert {len(points)} точек не удался ({e}); поточечный fallback"
+                )
+                self._reconnect()
+                for i in chunk:
+                    drug, vector = items[i]
+                    try:
+                        results[i] = self.add_vector(drug, vector, collection_name)
+                    except Exception as inner:
+                        logger.error(f"Ошибка fallback-записи '{drug.name}': {inner}")
+                        results[i] = False
+
+        return results
 
     @retry(
         stop=stop_after_attempt(3),

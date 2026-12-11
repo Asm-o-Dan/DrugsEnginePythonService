@@ -325,5 +325,39 @@ class TestKafkaMessageProcessing(unittest.TestCase):
             self.assertEqual(result, [])
 
 
+    def test_process_batch_uses_single_bulk_upsert(self):
+        """Батч сохраняется в Qdrant одним вызовом add_vectors_bulk, а не add_vector на каждую точку."""
+        from app.Classes.classes import Drug
+        mock_vector = MagicMock()
+        mock_vector.vectorize_bulk.return_value = [[0.1], [0.2], [0.3]]
+        mock_qdrant = MagicMock()
+        mock_qdrant.add_vectors_bulk.return_value = [True, False, True]
+        mock_api = MagicMock()
+        mock_api.get_batch_drug_info.return_value = [
+            {"query": "A", "status": "VERIFIED", "is_drug": True, "description": "a"},
+            {"query": "B", "status": "VERIFIED", "is_drug": True, "description": "b"},
+            {"query": "C", "status": "VERIFIED", "is_drug": True, "description": "c"},
+            {"query": "D", "status": "NOT_DRUG", "is_drug": False},
+        ]
+        msgs = [MagicMock(name=f"msg{i}") for i in range(4)]
+        batch = [
+            (m, Drug(name=n, manufacturer=None, country_code_id=None, country=None, id=str(i)))
+            for i, (m, n) in enumerate(zip(msgs, "ABCD"))
+        ]
+        with patch.object(KafkaDrugConsumer, '_configure_consumer', return_value=MagicMock()):
+            consumer = KafkaDrugConsumer(
+                vector_service=mock_vector,
+                qdrant_service=mock_qdrant,
+                api_service=mock_api
+            )
+            committed = consumer._process_batch(batch)
+
+        mock_qdrant.add_vectors_bulk.assert_called_once()
+        mock_qdrant.add_vector.assert_not_called()
+        self.assertEqual(len(mock_qdrant.add_vectors_bulk.call_args.args[0]), 3)
+        # D отфильтрован (коммит), A и C сохранены, B упал — не коммитим
+        self.assertCountEqual(committed, [msgs[3], msgs[0], msgs[2]])
+
+
 if __name__ == '__main__':
     unittest.main()

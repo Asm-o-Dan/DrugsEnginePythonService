@@ -214,10 +214,20 @@ class KafkaDrugConsumer:
                 texts_to_embed = [f"{drug.name}. {desc}" for _, drug, desc in verified_items]
                 vectors = self.vector_service.vectorize_bulk(texts_to_embed)
 
-                # 4. Сохранение в Qdrant
-                for (msg, drug, desc), vector in zip(verified_items, vectors):
+                # 4. Пакетное сохранение в Qdrant (один upsert на весь батч)
+                for (_, drug, desc) in verified_items:
                     drug.description = desc
-                    if self.qdrant_service.add_vector(drug, vector):
+                upsert_start = time.time()
+                saved_flags = self.qdrant_service.add_vectors_bulk(
+                    [(drug, vector) for (_, drug, _), vector in zip(verified_items, vectors)]
+                )
+                logger.info(
+                    "Пакетный upsert %d точек в Qdrant за %.3fs",
+                    len(saved_flags),
+                    time.time() - upsert_start,
+                )
+                for (msg, drug, _), saved in zip(verified_items, saved_flags):
+                    if saved:
                         committed_messages.append(msg)
                         metrics.inc_counter(
                             "drugsengine_python_drugs_processed_total"
